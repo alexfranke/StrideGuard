@@ -1,0 +1,6 @@
+{
+  "name": "StrideGuard",
+  "description": "Real-time runner motion and safety monitor with silent-override idle alarm, dual mi/km GPS tracking, and emergency alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
