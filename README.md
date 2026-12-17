@@ -110,9 +110,13 @@ When you install an `.apk` file directly on **Android 13, 14, 15, or 16** (from 
 
 Requirements: **JDK 17+** and **Android SDK (API 36)** (or Android Studio).
 
-1. **Decode the debug signing keystore** (required once after cloning if `debug.keystore` is not present):
+1. **Ensure a debug signing keystore exists** (required once after cloning if `debug.keystore` is not present):
    ```bash
-   base64 -d debug.keystore.base64 > debug.keystore
+   if [ -f debug.keystore.base64 ]; then
+     base64 -d debug.keystore.base64 > debug.keystore
+   else
+     keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+   fi
    ```
 2. **Run core unit tests:**
    ```bash
