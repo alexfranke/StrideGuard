@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CancelScheduleSend
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GpsFixed
@@ -57,23 +58,34 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.EmergencyContact
 import com.example.data.RunSessionLog
@@ -81,13 +93,15 @@ import com.example.data.UserSettings
 import com.example.monitor.GeoPoint
 import com.example.monitor.MonitorPhase
 import com.example.monitor.MonitorUiState
+import com.example.monitor.OsmMapTileCache
+import com.example.monitor.OsmTileKey
+import com.example.monitor.OsmViewport
 import com.example.ui.components.formatDurationSeconds
 import com.example.ui.components.formatTimeoutLabel
 import com.example.ui.components.formatTimestamp
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.util.Locale
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.roundToInt
 
 @Composable
 fun MonitorScreen(
@@ -97,11 +111,14 @@ fun MonitorScreen(
     recentRuns: List<RunSessionLog>,
     hasLocationPermission: Boolean,
     hasSmsPermission: Boolean,
+    hasNotificationPermission: Boolean,
     isAlarmVolumeMuted: Boolean,
     onRequestPermissions: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     onStartMonitoring: () -> Unit,
     onStopMonitoring: () -> Unit,
     onAcknowledgeSafe: () -> Unit,
+    onCancelFalseAlarm: () -> Unit,
     onSendSmsMapAlert: () -> Unit,
     onCallPrimaryContact: () -> Unit,
     onNavigateToContacts: () -> Unit,
@@ -126,9 +143,13 @@ fun MonitorScreen(
     ) {
         item { Spacer(modifier = Modifier.height(4.dp)) }
 
-        if (!hasLocationPermission || (settings.autoSendDirectSms && !hasSmsPermission)) {
+        if (!hasLocationPermission || !hasNotificationPermission || (settings.autoSendDirectSms && !hasSmsPermission)) {
             item {
-                PermissionCard(onGrantClick = onRequestPermissions)
+                PermissionCard(
+                    showNotificationSettingsButton = !hasNotificationPermission,
+                    onGrantClick = onRequestPermissions,
+                    onOpenNotificationSettings = onOpenNotificationSettings
+                )
             }
         }
 
@@ -168,16 +189,19 @@ fun MonitorScreen(
             )
         }
 
-        // Active Stationary / Triggered Emergency Action Card
+        // Active Stationary / Triggered / Uncancelled Alert Banner
         item {
             AnimatedVisibility(
                 visible = monitorState.phase == MonitorPhase.STATIONARY_WARNING ||
-                    monitorState.phase == MonitorPhase.ALERT_TRIGGERED
+                    monitorState.phase == MonitorPhase.ALERT_TRIGGERED ||
+                    monitorState.alertNeedsCancellation ||
+                    monitorState.falseAlarmSentStatus != null
             ) {
                 EmergencyActionBanner(
                     state = monitorState,
                     primaryContact = primaryContact,
                     onAcknowledgeSafe = onAcknowledgeSafe,
+                    onCancelFalseAlarm = onCancelFalseAlarm,
                     onSendSmsMapAlert = onSendSmsMapAlert,
                     onCallPrimaryContact = onCallPrimaryContact
                 )
@@ -294,7 +318,11 @@ fun MonitorScreen(
 }
 
 @Composable
-private fun PermissionCard(onGrantClick: () -> Unit) {
+private fun PermissionCard(
+    showNotificationSettingsButton: Boolean,
+    onGrantClick: () -> Unit,
+    onOpenNotificationSettings: () -> Unit
+) {
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
@@ -316,16 +344,30 @@ private fun PermissionCard(onGrantClick: () -> Unit) {
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = stringResource(R.string.permission_rationale_body),
+                text = if (showNotificationSettingsButton) {
+                    "Notifications are currently disabled. Enable Notifications so StrideGuard can show your live distance card on the lock screen and alert reliably."
+                } else {
+                    stringResource(R.string.permission_rationale_body)
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer
             )
             Spacer(modifier = Modifier.height(12.dp))
-            Button(
-                onClick = onGrantClick,
-                modifier = Modifier.testTag("grant_permissions_button")
-            ) {
-                Text(stringResource(R.string.permission_grant_action))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onGrantClick,
+                    modifier = Modifier.testTag("grant_permissions_button")
+                ) {
+                    Text(stringResource(R.string.permission_grant_action))
+                }
+                if (showNotificationSettingsButton) {
+                    OutlinedButton(
+                        onClick = onOpenNotificationSettings,
+                        modifier = Modifier.testTag("open_notification_settings_button")
+                    ) {
+                        Text("Notification Settings")
+                    }
+                }
             }
         }
     }
@@ -434,6 +476,102 @@ private fun HeroStatusCard(
                     }
                 }
 
+                // High-Visibility Spotlight for Active Run Distance or Stationary/Alert Inactive Time
+                if (state.isMonitoring) {
+                    val showInactiveSpotlight = state.phase == MonitorPhase.ALERT_TRIGGERED ||
+                        state.phase == MonitorPhase.STATIONARY_WARNING ||
+                        (state.alertNeedsCancellation && state.secondsSinceMovement > 0L)
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = accentColor.copy(alpha = 0.10f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("hero_spotlight_panel")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (showInactiveSpotlight) {
+                                val inactiveDisplay = if (state.phase == MonitorPhase.ALERT_TRIGGERED) {
+                                    state.totalStationarySeconds + state.secondsSinceMovement
+                                } else {
+                                    state.secondsSinceMovement
+                                }
+                                Text(
+                                    text = if (state.phase == MonitorPhase.ALERT_TRIGGERED) {
+                                        "TOTAL INACTIVE TIME (ALERT SENT)"
+                                    } else {
+                                        "INACTIVE TIME"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = accentColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = formatDurationSeconds(inactiveDisplay),
+                                    fontSize = 42.sp,
+                                    lineHeight = 46.sp,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = accentColor,
+                                    modifier = Modifier.testTag("hero_spotlight_inactive")
+                                )
+                                Text(
+                                    text = String.format(
+                                        Locale.US,
+                                        "Current stop: %s · Distance: %.2f mi / %.2f km",
+                                        formatDurationSeconds(state.secondsSinceMovement),
+                                        state.distanceMiles,
+                                        state.distanceKilometers
+                                    ),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            } else {
+                                Text(
+                                    text = "LIVE DISTANCE",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = accentColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = String.format(Locale.US, "%.2f mi", state.distanceMiles),
+                                        fontSize = 38.sp,
+                                        lineHeight = 42.sp,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.testTag("hero_spotlight_miles")
+                                    )
+                                    Text(
+                                        text = String.format(Locale.US, "%.2f km", state.distanceKilometers),
+                                        fontSize = 24.sp,
+                                        lineHeight = 28.sp,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(bottom = 3.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "Elapsed: ${formatDurationSeconds(state.elapsedSeconds)} · Motion active",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Real-Time Motion Sensor Activity Bar
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -521,19 +659,23 @@ private fun EmergencyActionBanner(
     state: MonitorUiState,
     primaryContact: EmergencyContact?,
     onAcknowledgeSafe: () -> Unit,
+    onCancelFalseAlarm: () -> Unit,
     onSendSmsMapAlert: () -> Unit,
     onCallPrimaryContact: () -> Unit
 ) {
     val isTriggered = state.phase == MonitorPhase.ALERT_TRIGGERED
-    val containerColor = if (isTriggered) {
-        MaterialTheme.colorScheme.errorContainer
-    } else {
-        MaterialTheme.colorScheme.tertiaryContainer
+    val needsCancel = state.alertNeedsCancellation
+    val isConfirmationOnly = !isTriggered && state.phase != MonitorPhase.STATIONARY_WARNING && !needsCancel
+
+    val containerColor = when {
+        isConfirmationOnly -> MaterialTheme.colorScheme.primaryContainer
+        isTriggered || needsCancel -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.tertiaryContainer
     }
-    val contentColor = if (isTriggered) {
-        MaterialTheme.colorScheme.onErrorContainer
-    } else {
-        MaterialTheme.colorScheme.onTertiaryContainer
+    val contentColor = when {
+        isConfirmationOnly -> MaterialTheme.colorScheme.onPrimaryContainer
+        isTriggered || needsCancel -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onTertiaryContainer
     }
 
     Card(
@@ -546,17 +688,26 @@ private fun EmergencyActionBanner(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = if (isTriggered) {
-                    "Idle limit reached — Preconfigured actions activated"
-                } else {
-                    "Stationary detected — Buzzing every ${state.alarmIntervalSeconds}s"
+                text = when {
+                    isConfirmationOnly -> "False Alarm Cancelled"
+                    isTriggered || needsCancel -> "Emergency Alert Sent — Send 'False Alarm' if You're Okay"
+                    else -> "Stationary detected — Buzzing every ${state.alarmIntervalSeconds}s"
                 },
                 style = MaterialTheme.typography.titleMedium,
                 color = contentColor,
                 fontWeight = FontWeight.Bold
             )
 
-            state.lastAlertSummary?.let { summary ->
+            state.falseAlarmSentStatus?.let { cancelStatus ->
+                Text(
+                    text = cancelStatus,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+            }
+
+            state.lastAlertSummary?.takeIf { it != state.falseAlarmSentStatus }?.let { summary ->
                 Text(
                     text = summary,
                     style = MaterialTheme.typography.bodyMedium,
@@ -571,20 +722,40 @@ private fun EmergencyActionBanner(
                 )
             }
 
-            Button(
-                onClick = onAcknowledgeSafe,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("im_safe_button")
-            ) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.action_im_safe))
+            if (needsCancel) {
+                Button(
+                    onClick = onCancelFalseAlarm,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("cancel_false_alarm_button")
+                ) {
+                    Icon(Icons.Default.CancelScheduleSend, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "False Alarm — Send 'I'm Okay' Text",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            if (state.phase == MonitorPhase.STATIONARY_WARNING || isTriggered) {
+                OutlinedButton(
+                    onClick = onAcknowledgeSafe,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("im_safe_button")
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.action_im_safe))
+                }
             }
 
             if (isTriggered) {
@@ -781,9 +952,40 @@ private fun LiveRouteCard(
     isMonitoring: Boolean,
     energyEfficient: Boolean
 ) {
+    val context = LocalContext.current
     val lineColor = MaterialTheme.colorScheme.primary
     val beaconColor = MaterialTheme.colorScheme.error
     val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val latestPoint = currentLocation ?: points.lastOrNull()
+
+    val viewport = remember(latestPoint, points.size, canvasSize) {
+        if (latestPoint != null && canvasSize.width > 0 && canvasSize.height > 0) {
+            OsmMapTileCache.buildViewport(
+                points = points,
+                latest = latestPoint,
+                widthPx = canvasSize.width.toFloat(),
+                heightPx = canvasSize.height.toFloat(),
+                defaultZoom = 16
+            )
+        } else {
+            null
+        }
+    }
+
+    var streetTiles by remember { mutableStateOf<List<Pair<OsmTileKey, android.graphics.Bitmap>>>(emptyList()) }
+    val tileRequestKey = viewport?.let {
+        "${it.zoom}_${it.topLeftTileX.toInt()}_${it.topLeftTileY.toInt()}_${canvasSize.width}x${canvasSize.height}"
+    }
+
+    LaunchedEffect(tileRequestKey) {
+        val vp = viewport ?: return@LaunchedEffect
+        val loaded = OsmMapTileCache.getTilesForViewport(context, vp, timeoutMs = 4000L)
+        if (loaded.isNotEmpty()) {
+            streetTiles = loaded
+        }
+    }
 
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -842,65 +1044,89 @@ private fun LiveRouteCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(132.dp)
+                    .height(196.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                    .clipToBounds()
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                    .onSizeChanged { canvasSize = it },
                 contentAlignment = Alignment.Center
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val cols = 6
-                    val rows = 4
-                    for (c in 1 until cols) {
-                        val x = size.width * (c / cols.toFloat())
-                        drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1.5f)
-                    }
-                    for (r in 1 until rows) {
-                        val y = size.height * (r / rows.toFloat())
-                        drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.5f)
+                    if (streetTiles.isNotEmpty() && viewport != null) {
+                        for ((coord, bmp) in streetTiles) {
+                            if (bmp.isRecycled) continue
+                            val left = ((coord.x - viewport.topLeftTileX) * OsmMapTileCache.TILE_SIZE).roundToInt()
+                            val top = ((coord.y - viewport.topLeftTileY) * OsmMapTileCache.TILE_SIZE).roundToInt()
+                            drawImage(
+                                image = bmp.asImageBitmap(),
+                                dstOffset = IntOffset(left, top),
+                                dstSize = IntSize(OsmMapTileCache.TILE_SIZE + 1, OsmMapTileCache.TILE_SIZE + 1)
+                            )
+                        }
+                    } else {
+                        val cols = 6
+                        val rows = 4
+                        for (c in 1 until cols) {
+                            val x = size.width * (c / cols.toFloat())
+                            drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1.5f)
+                        }
+                        for (r in 1 until rows) {
+                            val y = size.height * (r / rows.toFloat())
+                            drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.5f)
+                        }
                     }
 
-                    if (points.size >= 2) {
-                        var minLat = Double.MAX_VALUE
-                        var maxLat = -Double.MAX_VALUE
-                        var minLon = Double.MAX_VALUE
-                        var maxLon = -Double.MAX_VALUE
-                        points.forEach {
-                            minLat = min(minLat, it.latitude)
-                            maxLat = max(maxLat, it.latitude)
-                            minLon = min(minLon, it.longitude)
-                            maxLon = max(maxLon, it.longitude)
+                    if (viewport != null) {
+                        if (points.size >= 2) {
+                            val path = Path()
+                            points.forEachIndexed { idx, pt ->
+                                val (x, y) = viewport.toScreen(pt.latitude, pt.longitude)
+                                if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                            }
+                            drawPath(
+                                path = path,
+                                color = Color(0xCC064E3B),
+                                style = Stroke(width = 11f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                            )
+                            drawPath(
+                                path = path,
+                                color = lineColor,
+                                style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                            )
+                            val first = points.first()
+                            val (sx, sy) = viewport.toScreen(first.latitude, first.longitude)
+                            drawCircle(color = lineColor, radius = 8f, center = Offset(sx, sy))
+                            drawCircle(color = Color.White, radius = 4f, center = Offset(sx, sy))
                         }
-                        val latSpan = max(0.0005, maxLat - minLat)
-                        val lonSpan = max(0.0005, maxLon - minLon)
-                        val pad = 28f
-                        val w = size.width - pad * 2
-                        val h = size.height - pad * 2
+                        if (latestPoint != null) {
+                            val (lx, ly) = viewport.toScreen(latestPoint.latitude, latestPoint.longitude)
+                            drawCircle(color = beaconColor.copy(alpha = 0.28f), radius = 22f, center = Offset(lx, ly))
+                            drawCircle(color = beaconColor, radius = 10f, center = Offset(lx, ly))
+                            drawCircle(color = Color.White, radius = 4f, center = Offset(lx, ly))
+                        }
+                    }
+                }
 
-                        val path = Path()
-                        points.forEachIndexed { idx, pt ->
-                            val x = pad + (((pt.longitude - minLon) / lonSpan).toFloat() * w)
-                            val y = size.height - pad - (((pt.latitude - minLat) / latSpan).toFloat() * h)
-                            if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                        }
-                        drawPath(
-                            path = path,
-                            color = lineColor,
-                            style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                if (streetTiles.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color.White.copy(alpha = 0.82f),
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(6.dp)
+                    ) {
+                        Text(
+                            text = "© OpenStreetMap",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF1E293B),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
-                        val last = points.last()
-                        val lx = pad + (((last.longitude - minLon) / lonSpan).toFloat() * w)
-                        val ly = size.height - pad - (((last.latitude - minLat) / latSpan).toFloat() * h)
-                        drawCircle(color = beaconColor.copy(alpha = 0.25f), radius = 18f, center = Offset(lx, ly))
-                        drawCircle(color = beaconColor, radius = 9f, center = Offset(lx, ly))
-                    } else if (currentLocation != null) {
-                        drawCircle(color = beaconColor.copy(alpha = 0.25f), radius = 20f, center = center)
-                        drawCircle(color = beaconColor, radius = 9f, center = center)
                     }
                 }
 
                 if (points.isEmpty() && currentLocation == null) {
                     Text(
-                        text = if (isMonitoring) "Acquiring GPS coordinates..." else "Route map activates when monitoring starts",
+                        text = if (isMonitoring) "Acquiring GPS coordinates..." else "Street map activates when GPS locks",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

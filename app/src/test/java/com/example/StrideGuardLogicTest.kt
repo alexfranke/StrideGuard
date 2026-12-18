@@ -48,4 +48,17 @@ class StrideGuardLogicTest {
         assertEquals("+19195551212", AlertDispatcher.normalizePhoneForSms("+19195551212"))
         assertEquals("9195551212", AlertDispatcher.normalizePhoneForSms("919-555-1212"))
     }
+
+    @Test
+    fun `false alarm cancel message includes safe confirmation and dual distance`() {
+        val state = MonitorUiState(
+            distanceMeters = 5070.0,
+            currentLocation = GeoPoint(35.7796, -78.6382, 8f, 1000L)
+        )
+        val msg = AlertDispatcher.buildFalseAlarmMessage(state)
+        assertTrue(msg.contains("FALSE ALARM"))
+        assertTrue(msg.contains("3.15 mi"))
+        assertTrue(msg.contains("5.07 km"))
+        assertTrue(msg.contains("35.779600, -78.638200"))
+    }
 }

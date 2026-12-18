@@ -37,6 +37,8 @@ data class MonitorUiState(
     val alarmIntervalSeconds: Int = 10,
     val alarmBuzzCount: Int = 0,
     val alertTriggeredAtMillis: Long? = null,
+    val alertNeedsCancellation: Boolean = false,
+    val falseAlarmSentStatus: String? = null,
     val lastAlertSummary: String? = null,
     val webhookDispatchStatus: String? = null,
     val generatedMapUriString: String? = null

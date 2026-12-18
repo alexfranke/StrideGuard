@@ -1,10 +1,15 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -62,6 +67,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.monitor.LockScreenDiagnosticStatus
+import com.example.monitor.LockScreenDiagnostics
+import com.example.monitor.RunMonitorStateHolder
+import com.example.service.RunMonitorService
 import com.example.ui.MainViewModel
 import com.example.ui.screens.AboutScreen
 import com.example.ui.screens.ContactsScreen
@@ -84,12 +93,32 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        RunMonitorService.ensureNotificationChannels(this)
+        applyLockScreenWindowFlags(RunMonitorStateHolder.state.value.isMonitoring)
         setContent {
             val viewModel: MainViewModel = viewModel()
             val settings by viewModel.settings.collectAsStateWithLifecycle()
 
             StrideGuardTheme(darkTheme = settings.darkModeEnabled) {
                 StrideGuardApp(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyLockScreenWindowFlags(RunMonitorStateHolder.state.value.isMonitoring)
+    }
+
+    internal fun applyLockScreenWindowFlags(isMonitoring: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(isMonitoring)
+        } else {
+            @Suppress("DEPRECATION")
+            if (isMonitoring) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
             }
         }
     }
@@ -121,14 +150,51 @@ fun StrideGuardApp(viewModel: MainViewModel) {
         return hasSms && hasPhoneState
     }
 
+    fun checkNotificationPermission(): Boolean {
+        val runtimeGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return runtimeGranted && NotificationManagerCompat.from(context).areNotificationsEnabled()
+    }
+
+    fun openAppNotificationSettings() {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: Throwable) {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(fallback)
+        }
+    }
+
     var hasLocationPermission by remember { mutableStateOf(checkLocationPermission()) }
     var hasSmsPermission by remember { mutableStateOf(checkSmsPermission()) }
+    var hasNotificationPermission by remember { mutableStateOf(checkNotificationPermission()) }
+    var lockScreenStatus by remember { mutableStateOf(LockScreenDiagnostics.inspect(context)) }
     var startAfterPermission by remember { mutableStateOf(false) }
 
     val smsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         hasSmsPermission = checkSmsPermission()
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        hasNotificationPermission = checkNotificationPermission()
+        lockScreenStatus = LockScreenDiagnostics.inspect(context)
+        if (!hasNotificationPermission) {
+            openAppNotificationSettings()
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -139,6 +205,8 @@ fun StrideGuardApp(viewModel: MainViewModel) {
             checkLocationPermission()
         hasLocationPermission = grantedLocation
         hasSmsPermission = checkSmsPermission()
+        hasNotificationPermission = checkNotificationPermission()
+        lockScreenStatus = LockScreenDiagnostics.inspect(context)
         if (grantedLocation && startAfterPermission) {
             startAfterPermission = false
             viewModel.startMonitoring()
@@ -168,6 +236,8 @@ fun StrideGuardApp(viewModel: MainViewModel) {
                 val locGranted = checkLocationPermission()
                 hasLocationPermission = locGranted
                 hasSmsPermission = checkSmsPermission()
+                hasNotificationPermission = checkNotificationPermission()
+                lockScreenStatus = LockScreenDiagnostics.inspect(context)
                 if (locGranted) {
                     viewModel.refreshCurrentLocation()
                 }
@@ -181,6 +251,10 @@ fun StrideGuardApp(viewModel: MainViewModel) {
         if (hasLocationPermission) {
             viewModel.refreshCurrentLocation()
         }
+    }
+
+    LaunchedEffect(monitorState.isMonitoring) {
+        (context as? MainActivity)?.applyLockScreenWindowFlags(monitorState.isMonitoring)
     }
 
     LaunchedEffect(actionFeedback) {
@@ -300,11 +374,14 @@ fun StrideGuardApp(viewModel: MainViewModel) {
                             recentRuns = recentRuns,
                             hasLocationPermission = hasLocationPermission,
                             hasSmsPermission = hasSmsPermission,
+                            hasNotificationPermission = hasNotificationPermission,
                             isAlarmVolumeMuted = isAlarmMuted,
                             onRequestPermissions = { requestRequiredPermissions(autoStartOnGrant = true) },
+                            onOpenNotificationSettings = { openAppNotificationSettings() },
                             onStartMonitoring = { viewModel.startMonitoring() },
                             onStopMonitoring = { viewModel.stopMonitoring() },
                             onAcknowledgeSafe = { viewModel.acknowledgeSafeReset() },
+                            onCancelFalseAlarm = { viewModel.cancelFalseAlarmWithSms() },
                             onSendSmsMapAlert = {
                                 viewModel.launchSmsOrMapAlert(
                                     contact = primaryContact,
@@ -359,6 +436,23 @@ fun StrideGuardApp(viewModel: MainViewModel) {
                         SettingsScreen(
                             settings = settings,
                             isAlarmVolumeMuted = isAlarmMuted,
+                            hasNotificationPermission = hasNotificationPermission,
+                            lockScreenStatus = lockScreenStatus,
+                            onRequestNotificationPermission = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    openAppNotificationSettings()
+                                }
+                            },
+                            onOpenChannelSettings = { LockScreenDiagnostics.openMonitorChannelSettings(context) },
+                            onOpenSystemLockSettings = { LockScreenDiagnostics.openSystemSecurityLockSettings(context) },
+                            onTestLockScreenNotification = {
+                                viewModel.postTestLockScreenNotification()
+                                lockScreenStatus = LockScreenDiagnostics.inspect(context)
+                            },
                             onSetIdleTimeoutSeconds = { viewModel.setIdleTimeoutSeconds(it) },
                             onSetAlarmIntervalSeconds = { viewModel.setAlarmIntervalSeconds(it) },
                             onSetStationaryGraceSeconds = { viewModel.setStationaryGraceSeconds(it) },

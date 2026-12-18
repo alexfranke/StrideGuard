@@ -8,7 +8,7 @@
 
 If you just want to install StrideGuard on an Android phone without compiling code:
 
-- **Direct APK download:** [`releases/StrideGuard-v1.1.apk`](releases/StrideGuard-v1.1.apk) *(tap the link on GitHub, then tap **Download** / **View raw**)*
+- **Direct APK download:** [`releases/StrideGuard.apk`](releases/StrideGuard.apk) *(tap the link on GitHub, then tap **Download** / **View raw**)*
 - **Automated CI builds:** Every update pushed to this repository also builds a fresh APK under the **Actions → Build Android APK → Artifacts** section.
 
 > **Important Android 13+ Note (`SEND_SMS` Restricted Settings):** Because this app is installed directly from an APK rather than the Google Play Store, Android 13+ locks the **SMS** permission under *Restricted Settings* until you unlock it once. See the **[`SEND_SMS` Restriction & Installation Guide](#send_sms-restriction--why-installation-requires-extra-steps)** below so automatic texting works properly.
@@ -47,14 +47,14 @@ When you install an `.apk` file directly on **Android 13, 14, 15, or 16** (from 
    - **Location:** Allow all the time *(recommended so GPS continues when the screen turns off)* or While using the app
    - **Notifications:** Allow
 
-*(Tip for power users: Installing the APK from a computer via USB using `adb install releases/StrideGuard-v1.1.apk` automatically bypasses Android's Restricted Settings lock.)*
+*(Tip for power users: Installing the APK from a computer via USB using `adb install releases/StrideGuard.apk` automatically bypasses Android's Restricted Settings lock.)*
 
 ---
 
 ## How to Install on an Android Phone
 
-1. **Download the APK:** On your Android phone, open [`releases/StrideGuard-v1.1.apk`](releases/StrideGuard-v1.1.apk) in GitHub and tap **Download** / **View raw**.
-2. **Install the file:** Open your Downloads / Files app and tap `StrideGuard-v1.1.apk`. If prompted that your browser/Files app isn't allowed to install unknown apps, tap **Settings** → enable **Allow from this source**, then go back and tap **Install**.
+1. **Download the APK:** On your Android phone, open [`releases/StrideGuard.apk`](releases/StrideGuard.apk) in GitHub and tap **Download** / **View raw**.
+2. **Install the file:** Open your Downloads / Files app and tap `StrideGuard.apk`. If prompted that your browser/Files app isn't allowed to install unknown apps, tap **Settings** → enable **Allow from this source**, then go back and tap **Install**.
 3. **Unlock `SEND_SMS` (Android 13+):** Follow the **4-step Restricted Settings unlock** above so background texting is enabled.
 4. **Disable Aggressive Battery Killing (Recommended):** In **Settings → Apps → StrideGuard → App battery usage**, choose **Unrestricted** so Android doesn't pause GPS or sensor tracking during long runs.
 5. **Check Alarm Volume:** Ensure Android's **Alarm volume** slider is turned up in your phone's Sound settings so the silent-override buzz is audible when the ringer is muted.
@@ -85,7 +85,7 @@ When you install an `.apk` file directly on **Android 13, 14, 15, or 16** (from 
 .
 ├── .github/workflows/build-apk.yml   # GitHub Actions CI workflow to test & build APK artifacts
 ├── releases/
-│   └── StrideGuard-v1.1.apk          # Prebuilt installable Android APK (Version 1.1, Build 2)
+│   └── StrideGuard.apk               # Prebuilt installable Android APK (Version 1.2, Build 3)
 ├── app/
 │   ├── build.gradle.kts              # App Gradle build configuration & dependencies
 │   └── src/

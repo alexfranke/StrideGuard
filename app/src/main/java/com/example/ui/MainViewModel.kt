@@ -78,6 +78,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         RunMonitorService.resetTimer(appContext)
     }
 
+    fun cancelFalseAlarmWithSms() {
+        RunMonitorService.cancelFalseAlarm(appContext)
+        _actionFeedback.value = "Sending 'False Alarm - I'm Okay' text..."
+    }
+
     fun saveContact(contact: EmergencyContact) {
         viewModelScope.launch {
             val existing = contacts.value
@@ -175,6 +180,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 alarmBuzzer.isAlarmVolumeZero() -> "Vibrated — system Alarm volume is 0 (raise Alarm volume to hear audio)"
                 else -> "Played ${style.label} on Alarm stream"
             }
+        }
+    }
+
+    fun postTestLockScreenNotification() {
+        val posted = RunMonitorService.postSampleLockScreenNotification(appContext)
+        _actionFeedback.value = if (posted) {
+            "Test card posted — press Power to lock, then wake your screen to check below the clock"
+        } else {
+            "Notification permission is blocked — tap Enable / App Notification Settings first"
         }
     }
 

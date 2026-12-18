@@ -88,6 +88,7 @@ class RunMonitorService : Service(), SensorEventListener {
     @Volatile
     private var isMonitoringActive = false
 
+    private val locationLock = Any()
     private var lastAcceptedLocation: Location? = null
     private val gravityEstimate = FloatArray(3)
     private var hasGravityEstimate = false
@@ -147,6 +148,7 @@ class RunMonitorService : Service(), SensorEventListener {
             ACTION_START -> startMonitoring()
             ACTION_STOP -> stopMonitoring()
             ACTION_RESET_TIMER -> acknowledgeAndResetTimer()
+            ACTION_CANCEL_FALSE_ALARM -> cancelFalseAlarmWithSms()
         }
         return START_STICKY
     }
@@ -187,6 +189,8 @@ class RunMonitorService : Service(), SensorEventListener {
                     alarmIntervalSeconds = currentSettings.alarmIntervalSeconds,
                     alarmBuzzCount = 0,
                     alertTriggeredAtMillis = null,
+                    alertNeedsCancellation = false,
+                    falseAlarmSentStatus = null,
                     lastAlertSummary = null,
                     webhookDispatchStatus = null,
                     generatedMapUriString = null
@@ -292,6 +296,47 @@ class RunMonitorService : Service(), SensorEventListener {
             )
         }
         updateMonitorNotification()
+    }
+
+    private fun cancelFalseAlarmWithSms() {
+        val snapshot = RunMonitorStateHolder.state.value
+        val nowMs = SystemClock.elapsedRealtime()
+        val prevEp = stationaryEpisodeStartMs?.let { ((nowMs - it) / 1000L).coerceAtLeast(0L) } ?: 0L
+        stationaryEpisodeStartMs = null
+        lastMovementElapsedMs = nowMs
+        lastBuzzElapsedMs = 0L
+        clearAlertNotification()
+
+        serviceScope.launch {
+            val contacts = safetyRepository.getEnabledContacts()
+            val (ok, smsResult) = if (contacts.isNotEmpty()) {
+                AlertDispatcher.sendFalseAlarmSmsAlerts(
+                    context = applicationContext,
+                    contacts = contacts,
+                    state = snapshot
+                )
+            } else {
+                false to "No enabled emergency contacts to text"
+            }
+
+            AlertDispatcher.dispatchWebhooks(contacts, snapshot, isFalseAlarm = true)
+
+            RunMonitorStateHolder.update { state ->
+                state.copy(
+                    phase = if (isMonitoringActive) MonitorPhase.MOVING else state.phase,
+                    secondsSinceMovement = 0L,
+                    previousStationarySeconds = if (prevEp > 0L) prevEp else state.previousStationarySeconds,
+                    totalStationarySeconds = state.totalStationarySeconds + prevEp,
+                    stationaryEpisodesCount = if (prevEp > 0L) state.stationaryEpisodesCount + 1 else state.stationaryEpisodesCount,
+                    alertNeedsCancellation = !ok && state.alertNeedsCancellation,
+                    falseAlarmSentStatus = smsResult,
+                    lastAlertSummary = smsResult
+                )
+            }
+            if (isMonitoringActive) {
+                updateMonitorNotification()
+            }
+        }
     }
 
     private fun registerMotionSensors() {
@@ -537,6 +582,8 @@ class RunMonitorService : Service(), SensorEventListener {
 
             RunMonitorStateHolder.update {
                 it.copy(
+                    alertNeedsCancellation = smsSentSuccessfully || primaryContact != null,
+                    falseAlarmSentStatus = null,
                     lastAlertSummary = smsSummary,
                     generatedMapUriString = mapUri?.toString()
                 )
@@ -593,30 +640,39 @@ class RunMonitorService : Service(), SensorEventListener {
         }
 
         val efficient = currentSettings.energyEfficientMode
-        val intervalMs = if (efficient) 4500L else 2000L
+        val intervalMs = if (efficient) 4500L else 2500L
         val request = LocationRequest.Builder(
             Priority.PRIORITY_HIGH_ACCURACY,
             intervalMs
         )
-            .setMinUpdateIntervalMillis(if (efficient) 2500L else 1000L)
-            .setMinUpdateDistanceMeters(0f)
+            .setMinUpdateIntervalMillis(if (efficient) 3000L else 1500L)
+            .setMinUpdateDistanceMeters(if (efficient) 4f else 2f)
             .build()
 
+        // Use ONLY FusedLocationProvider as primary stream so parallel providers don't double-count distance.
+        // Fall back to LocationManager.GPS_PROVIDER only if Fused fails.
         try {
             fusedLocationClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+                .addOnFailureListener {
+                    attachNativeGpsFallback(intervalMs)
+                }
         } catch (_: SecurityException) {
+        } catch (_: Throwable) {
+            attachNativeGpsFallback(intervalMs)
         }
+    }
 
-        // Also attach native LocationManager GPS + Network fallback
+    private fun attachNativeGpsFallback(intervalMs: Long) {
         try {
-            val lm = locationManager
-            if (lm != null) {
-                if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                    lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, intervalMs, 0f, nativeLocationListener, Looper.getMainLooper())
-                }
-                if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                    lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 8000L, 0f, nativeLocationListener, Looper.getMainLooper())
-                }
+            val lm = locationManager ?: return
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER,
+                    intervalMs,
+                    3f,
+                    nativeLocationListener,
+                    Looper.getMainLooper()
+                )
             }
         } catch (_: SecurityException) {
         } catch (_: Throwable) {
@@ -641,41 +697,50 @@ class RunMonitorService : Service(), SensorEventListener {
 
     private fun handleLocationUpdate(location: Location) {
         if (!isMonitoringActive) return
-        val accuracy = if (location.hasAccuracy()) location.accuracy else 25f
+        if (location.latitude == 0.0 && location.longitude == 0.0) return
 
-        val prev = lastAcceptedLocation
+        val accuracy = if (location.hasAccuracy()) location.accuracy else 25f
         var addedDistance = 0.0
-        if (accuracy <= 55f) {
-            if (prev != null) {
-                val delta = prev.distanceTo(location)
-                // Filter GPS drift when stationary & unrealistic teleport spikes
-                val speedOk = !location.hasSpeed() || location.speed >= 0.45f || delta >= 6f
-                if (delta in 2.5f..150f && speedOk) {
-                    addedDistance = delta.toDouble()
-                    lastAcceptedLocation = location
-                    // Significant GPS travel also confirms user is moving
-                    if (delta >= 7f) {
-                        onMovementDetected(0.75f)
+
+        synchronized(locationLock) {
+            val prev = lastAcceptedLocation
+            if (accuracy <= 30f) {
+                if (prev != null) {
+                    // Reject out-of-order or duplicate timestamps that cause zig-zag double counting
+                    if (location.time > prev.time) {
+                        val delta = prev.distanceTo(location)
+                        val dtSeconds = ((location.time - prev.time) / 1000.0).coerceAtLeast(1.0)
+                        val impliedSpeedMps = delta / dtSeconds
+                        val minEffectiveDelta = maxOf(5.5f, accuracy * 0.45f)
+                        val speedOk = (!location.hasSpeed() || location.speed >= 0.55f || delta >= 10f) &&
+                            impliedSpeedMps <= 10.5
+
+                        if (delta >= minEffectiveDelta && delta <= 150f && speedOk) {
+                            addedDistance = delta.toDouble()
+                            lastAcceptedLocation = location
+                            if (delta >= 10f) {
+                                onMovementDetected(0.75f)
+                            }
+                        }
                     }
+                } else {
+                    lastAcceptedLocation = location
                 }
-            } else {
-                lastAcceptedLocation = location
             }
         }
 
         val geoPoint = location.toGeoPoint()
 
         RunMonitorStateHolder.update { state ->
-            // Always update currentLocation unless we already have a much more accurate recent fix
             val existing = state.currentLocation
             val shouldUpdatePosition = existing == null ||
-                accuracy <= 55f ||
+                accuracy <= 35f ||
                 (System.currentTimeMillis() - existing.timestampMillis) > 15_000L
 
             val nextLoc = if (shouldUpdatePosition) geoPoint else existing
             val shouldAppendPoint = state.routePoints.isEmpty() || addedDistance > 0.0
             val updatedRoute = if (shouldAppendPoint) {
-                (state.routePoints + nextLoc).takeLast(300)
+                (state.routePoints + nextLoc).takeLast(400)
             } else {
                 state.routePoints
             }
@@ -707,33 +772,15 @@ class RunMonitorService : Service(), SensorEventListener {
     }
 
     private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            val monitorChannel = NotificationChannel(
-                CHANNEL_MONITOR_ID,
-                getString(R.string.notif_channel_monitor_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notif_channel_monitor_desc)
-                setShowBadge(false)
-            }
-
-            val alertChannel = NotificationChannel(
-                CHANNEL_ALERT_ID,
-                getString(R.string.notif_channel_alert_name),
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = getString(R.string.notif_channel_alert_desc)
-                enableVibration(true)
-            }
-            nm.createNotificationChannel(monitorChannel)
-            nm.createNotificationChannel(alertChannel)
-        }
+        ensureNotificationChannels(this)
     }
 
     private fun updateMonitorNotification() {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(MONITOR_NOTIFICATION_ID, buildMonitorNotification(RunMonitorStateHolder.state.value))
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(MONITOR_NOTIFICATION_ID, buildMonitorNotification(RunMonitorStateHolder.state.value))
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun buildMonitorNotification(state: com.example.monitor.MonitorUiState): Notification {
@@ -758,32 +805,77 @@ class RunMonitorService : Service(), SensorEventListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val statusLabel = when (state.phase) {
-            MonitorPhase.MOVING -> "Moving"
-            MonitorPhase.STATIONARY_WARNING -> "Stationary (${state.secondsSinceMovement}s)"
-            MonitorPhase.ALERT_TRIGGERED -> "ALERT TRIGGERED"
-            MonitorPhase.IDLE -> "Ready"
-        }
-
-        val contentText = String.format(
-            Locale.US,
-            "%s · %.2f mi (%.2f km) · Elapsed %s",
-            statusLabel,
-            state.distanceMiles,
-            state.distanceKilometers,
-            formatDuration(state.elapsedSeconds)
+        val falseAlarmPending = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, RunMonitorService::class.java).apply { action = ACTION_CANCEL_FALSE_ALARM },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val isInactiveAlert = state.phase == MonitorPhase.ALERT_TRIGGERED ||
+            (state.phase == MonitorPhase.STATIONARY_WARNING && state.secondsSinceMovement > 0L)
+
+        val title = if (isInactiveAlert) {
+            val alertBadge = if (state.phase == MonitorPhase.ALERT_TRIGGERED) "  •  ALERT SENT" else "  •  BUZZING"
+            String.format(
+                Locale.US,
+                "INACTIVE %s%s",
+                formatDuration(state.secondsSinceMovement),
+                alertBadge
+            )
+        } else {
+            String.format(
+                Locale.US,
+                "%.2f mi  •  %.2f km  (MOVING)",
+                state.distanceMiles,
+                state.distanceKilometers
+            )
+        }
+
+        val bigBody = if (isInactiveAlert) {
+            String.format(
+                Locale.US,
+                "Stopped for %s (Total inactive %s)\nDistance: %.2f mi / %.2f km · Elapsed %s",
+                formatDuration(state.secondsSinceMovement),
+                formatDuration(state.totalStationarySeconds + state.secondsSinceMovement),
+                state.distanceMiles,
+                state.distanceKilometers,
+                formatDuration(state.elapsedSeconds)
+            )
+        } else {
+            String.format(
+                Locale.US,
+                "Elapsed: %s  ·  Idle limit: %s\nDistance: %.2f mi / %.2f km · Motion OK",
+                formatDuration(state.elapsedSeconds),
+                formatDuration(state.idleTimeoutSeconds.toLong()),
+                state.distanceMiles,
+                state.distanceKilometers
+            )
+        }
+
+        val compactText = if (isInactiveAlert) {
+            String.format(Locale.US, "%.2f mi / %.2f km · Tap I'm Okay or False Alarm", state.distanceMiles, state.distanceKilometers)
+        } else {
+            String.format(Locale.US, "Elapsed %s · Idle limit %s · Motion OK", formatDuration(state.elapsedSeconds), formatDuration(state.idleTimeoutSeconds.toLong()))
+        }
+
         val builder = NotificationCompat.Builder(this, CHANNEL_MONITOR_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("StrideGuard Active")
-            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_notification_shield)
+            .setContentTitle(title)
+            .setContentText(compactText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigBody))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setShowWhen(true)
             .setContentIntent(openAppIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(0, "Stop", stopPending)
 
-        if (state.phase != MonitorPhase.MOVING) {
+        if (state.alertNeedsCancellation) {
+            builder.addAction(0, "False Alarm", falseAlarmPending)
+        } else if (state.phase != MonitorPhase.MOVING) {
             builder.addAction(0, "I'm Okay", resetPending)
         }
         return builder.build()
@@ -818,10 +910,10 @@ class RunMonitorService : Service(), SensorEventListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val resetPending = PendingIntent.getService(
+        val falseAlarmPending = PendingIntent.getService(
             this,
             12,
-            Intent(this, RunMonitorService::class.java).apply { action = ACTION_RESET_TIMER },
+            Intent(this, RunMonitorService::class.java).apply { action = ACTION_CANCEL_FALSE_ALARM },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -831,26 +923,31 @@ class RunMonitorService : Service(), SensorEventListener {
             "StrideGuard: Stationary Timer Expired"
         }
         val notifText = if (smsSentSuccessfully) {
-            "$smsSummary · Tap to share route map image."
+            "$smsSummary · Tap 'False Alarm' to send an I'm Okay text."
         } else {
             "$smsSummary · Tap to send GPS & map alert."
         }
         val actionLabel = if (smsSentSuccessfully) "Share Map" else "Send Alert"
 
         val notif = NotificationCompat.Builder(this, CHANNEL_ALERT_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_shield)
             .setContentTitle(notifTitle)
             .setContentText(notifText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(notifText))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openAppIntent)
             .setAutoCancel(true)
+            .addAction(0, "False Alarm", falseAlarmPending)
             .addAction(0, actionLabel, sendAlertPending)
-            .addAction(0, "I'm Okay", resetPending)
             .build()
 
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(ALERT_NOTIFICATION_ID, notif)
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(ALERT_NOTIFICATION_ID, notif)
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun clearAlertNotification() {
@@ -883,11 +980,83 @@ class RunMonitorService : Service(), SensorEventListener {
         const val ACTION_START = "com.example.action.START_MONITOR"
         const val ACTION_STOP = "com.example.action.STOP_MONITOR"
         const val ACTION_RESET_TIMER = "com.example.action.RESET_TIMER"
+        const val ACTION_CANCEL_FALSE_ALARM = "com.example.action.CANCEL_FALSE_ALARM"
 
-        private const val CHANNEL_MONITOR_ID = "strideguard_monitor"
+        const val CHANNEL_MONITOR_ID = "strideguard_monitor_v4"
         private const val CHANNEL_ALERT_ID = "strideguard_alert"
         private const val MONITOR_NOTIFICATION_ID = 1001
         private const val ALERT_NOTIFICATION_ID = 1002
+        private const val TEST_LOCKSCREEN_NOTIFICATION_ID = 1003
+
+        fun ensureNotificationChannels(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                // Delete legacy silent-flagged monitor channels if present so users see a clean single entry
+                try {
+                    nm.deleteNotificationChannel("strideguard_monitor_v2")
+                    nm.deleteNotificationChannel("strideguard_monitor_v3")
+                } catch (_: Throwable) {
+                }
+                // Keep default channel sound (without setSound(null, null)) so SystemUI classifies
+                // this as a standard lock-screen visible notification instead of a Silent notification.
+                // setOnlyAlertOnce(true) ensures 2s live updates remain completely quiet.
+                val monitorChannel = NotificationChannel(
+                    CHANNEL_MONITOR_ID,
+                    context.getString(R.string.notif_channel_monitor_name),
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = context.getString(R.string.notif_channel_monitor_desc)
+                    enableVibration(false)
+                    setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+
+                val alertChannel = NotificationChannel(
+                    CHANNEL_ALERT_ID,
+                    context.getString(R.string.notif_channel_alert_name),
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = context.getString(R.string.notif_channel_alert_desc)
+                    enableVibration(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                nm.createNotificationChannel(monitorChannel)
+                nm.createNotificationChannel(alertChannel)
+            }
+        }
+
+        fun postSampleLockScreenNotification(context: Context): Boolean {
+            return try {
+                ensureNotificationChannels(context)
+                val openAppIntent = PendingIntent.getActivity(
+                    context,
+                    20,
+                    Intent(context, MainActivity::class.java),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = NotificationCompat.Builder(context, CHANNEL_MONITOR_ID)
+                    .setSmallIcon(R.drawable.ic_notification_shield)
+                    .setContentTitle("1.50 mi  •  2.41 km  (LOCK SCREEN TEST)")
+                    .setContentText("Elapsed 14:30 · Lock your phone & wake screen to check")
+                    .setStyle(
+                        NotificationCompat.BigTextStyle().bigText(
+                            "Elapsed: 14:30 · Motion OK\nLock your phone now and wake the screen to verify this StrideGuard card appears below the clock."
+                        )
+                    )
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
+                    .setContentIntent(openAppIntent)
+                    .build()
+                val nm = context.getSystemService(NotificationManager::class.java)
+                nm.notify(TEST_LOCKSCREEN_NOTIFICATION_ID, notif)
+                true
+            } catch (_: SecurityException) {
+                false
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, RunMonitorService::class.java).apply { action = ACTION_START }
@@ -905,6 +1074,11 @@ class RunMonitorService : Service(), SensorEventListener {
 
         fun resetTimer(context: Context) {
             val intent = Intent(context, RunMonitorService::class.java).apply { action = ACTION_RESET_TIMER }
+            context.startService(intent)
+        }
+
+        fun cancelFalseAlarm(context: Context) {
+            val intent = Intent(context, RunMonitorService::class.java).apply { action = ACTION_CANCEL_FALSE_ALARM }
             context.startService(intent)
         }
     }

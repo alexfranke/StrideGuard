@@ -2,7 +2,6 @@ package com.example.monitor
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -14,38 +13,14 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.core.graphics.withClip
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.TimeUnit
-import kotlin.math.PI
-import kotlin.math.ceil
-import kotlin.math.cos
-import kotlin.math.floor
-import kotlin.math.ln
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.tan
 
 object MapSnapshotGenerator {
-
-    private const val TILE_SIZE = 256
-
-    private val tileClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3, TimeUnit.SECONDS)
-            .build()
-    }
 
     suspend fun generateAndSave(
         context: Context,
@@ -56,7 +31,6 @@ object MapSnapshotGenerator {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 
-        // Base canvas background
         canvas.drawColor(Color.parseColor("#0B1120"))
 
         val mapTop = 98f
@@ -69,21 +43,27 @@ object MapSnapshotGenerator {
         val latest = state.currentLocation ?: points.lastOrNull()
 
         var renderedStreetTiles = false
-        var projection: MercatorProjection? = null
+        var viewport: OsmViewport? = null
 
         if (latest != null) {
-            projection = buildProjection(points, latest, mapRect)
-            val tiles = fetchTilesForProjection(projection)
+            viewport = OsmMapTileCache.buildViewport(
+                points = points,
+                latest = latest,
+                widthPx = mapRect.width(),
+                heightPx = mapRect.height(),
+                defaultZoom = 16
+            )
+            val tiles = OsmMapTileCache.getTilesForViewport(context, viewport)
             if (tiles.isNotEmpty()) {
                 canvas.withClip(mapRect) {
                     canvas.drawColor(Color.parseColor("#E5E7EB"))
                     val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG)
                     for ((coord, tileBitmap) in tiles) {
-                        val left = mapRect.left + ((coord.x - projection.topLeftTileX) * TILE_SIZE).toFloat()
-                        val top = mapRect.top + ((coord.y - projection.topLeftTileY) * TILE_SIZE).toFloat()
-                        val dst = RectF(left, top, left + TILE_SIZE, top + TILE_SIZE)
+                        if (tileBitmap.isRecycled) continue
+                        val left = mapRect.left + ((coord.x - viewport.topLeftTileX) * OsmMapTileCache.TILE_SIZE).toFloat()
+                        val top = mapRect.top + ((coord.y - viewport.topLeftTileY) * OsmMapTileCache.TILE_SIZE).toFloat()
+                        val dst = RectF(left, top, left + OsmMapTileCache.TILE_SIZE, top + OsmMapTileCache.TILE_SIZE)
                         canvas.drawBitmap(tileBitmap, Rect(0, 0, tileBitmap.width, tileBitmap.height), dst, tilePaint)
-                        tileBitmap.recycle()
                     }
                 }
                 renderedStreetTiles = true
@@ -94,7 +74,6 @@ object MapSnapshotGenerator {
             drawFallbackGrid(canvas, mapRect)
         }
 
-        // Subtle map border
         val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = if (renderedStreetTiles) Color.parseColor("#64748B") else Color.parseColor("#334155")
             style = Paint.Style.STROKE
@@ -123,8 +102,7 @@ object MapSnapshotGenerator {
         val timeWidth = subtitlePaint.measureText(timeText)
         canvas.drawText(timeText, width - 28f - timeWidth, 50f, subtitlePaint)
 
-        // Draw route & emergency pin projected accurately onto the street map (or center)
-        if (latest != null && projection != null) {
+        if (latest != null && viewport != null) {
             canvas.withClip(mapRect) {
                 if (points.size >= 2) {
                     val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -143,20 +121,22 @@ object MapSnapshotGenerator {
                     }
                     val path = Path()
                     points.forEachIndexed { idx, pt ->
-                        val (px, py) = projection.toScreen(pt.latitude, pt.longitude)
+                        val (vx, vy) = viewport.toScreen(pt.latitude, pt.longitude)
+                        val px = mapLeft + vx
+                        val py = mapTop + vy
                         if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
                     }
                     canvas.drawPath(path, outlinePaint)
                     canvas.drawPath(path, routePaint)
 
                     val startPt = points.first()
-                    val (sx, sy) = projection.toScreen(startPt.latitude, startPt.longitude)
-                    canvas.drawCircle(sx, sy, 13f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#059669") })
-                    canvas.drawCircle(sx, sy, 6f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
+                    val (svx, svy) = viewport.toScreen(startPt.latitude, startPt.longitude)
+                    canvas.drawCircle(mapLeft + svx, mapTop + svy, 13f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#059669") })
+                    canvas.drawCircle(mapLeft + svx, mapTop + svy, 6f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
                 }
 
-                val (ex, ey) = projection.toScreen(latest.latitude, latest.longitude)
-                drawAlertBeacon(canvas, ex, ey)
+                val (evx, evy) = viewport.toScreen(latest.latitude, latest.longitude)
+                drawAlertBeacon(canvas, mapLeft + evx, mapTop + evy)
             }
         } else {
             val centerX = (mapLeft + mapRight) / 2f
@@ -171,7 +151,6 @@ object MapSnapshotGenerator {
             canvas.drawText("Awaiting GPS satellite lock", centerX, centerY + 70f, noFixPaint)
         }
 
-        // Compass badge top-right of map frame
         val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CC0F172A") }
         canvas.drawRoundRect(RectF(mapRight - 134f, mapTop + 16f, mapRight - 16f, mapTop + 60f), 12f, 12f, badgeBg)
         val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -181,7 +160,6 @@ object MapSnapshotGenerator {
         }
         canvas.drawText("GPS N ↑", mapRight - 118f, mapTop + 45f, badgeText)
 
-        // OpenStreetMap attribution pill if street map rendered
         if (renderedStreetTiles) {
             val attrBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CCFFFFFF") }
             canvas.drawRoundRect(RectF(mapLeft + 14f, mapBottom - 44f, mapLeft + 270f, mapBottom - 12f), 10f, 10f, attrBg)
@@ -193,7 +171,6 @@ object MapSnapshotGenerator {
             canvas.drawText("© OpenStreetMap contributors", mapLeft + 24f, mapBottom - 22f, attrPaint)
         }
 
-        // Bottom telemetry card
         val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#131B2E")
         }
@@ -242,122 +219,6 @@ object MapSnapshotGenerator {
             bitmap.recycle()
             null
         }
-    }
-
-    private data class TileCoord(val z: Int, val x: Int, val y: Int)
-
-    private data class MercatorProjection(
-        val zoom: Int,
-        val topLeftTileX: Double,
-        val topLeftTileY: Double,
-        val mapRect: RectF
-    ) {
-        fun toScreen(lat: Double, lon: Double): Pair<Float, Float> {
-            val (tx, ty) = latLonToTile(lat, lon, zoom)
-            val px = mapRect.left + ((tx - topLeftTileX) * TILE_SIZE).toFloat()
-            val py = mapRect.top + ((ty - topLeftTileY) * TILE_SIZE).toFloat()
-            return px to py
-        }
-    }
-
-    private fun buildProjection(
-        points: List<GeoPoint>,
-        latest: GeoPoint,
-        mapRect: RectF
-    ): MercatorProjection {
-        val all = if (points.isNotEmpty()) points + latest else listOf(latest)
-        var minLat = Double.MAX_VALUE
-        var maxLat = -Double.MAX_VALUE
-        var minLon = Double.MAX_VALUE
-        var maxLon = -Double.MAX_VALUE
-        for (p in all) {
-            minLat = min(minLat, p.latitude)
-            maxLat = max(maxLat, p.latitude)
-            minLon = min(minLon, p.longitude)
-            maxLon = max(maxLon, p.longitude)
-        }
-
-        val centerLat = (minLat + maxLat) / 2.0
-        val centerLon = (minLon + maxLon) / 2.0
-        val usableW = (mapRect.width() - 120f).coerceAtLeast(256f)
-        val usableH = (mapRect.height() - 120f).coerceAtLeast(200f)
-
-        var chosenZoom = 16
-        if (all.size >= 2 && (maxLat - minLat > 0.0001 || maxLon - minLon > 0.0001)) {
-            for (z in 17 downTo 11) {
-                val (tx1, ty1) = latLonToTile(maxLat, minLon, z)
-                val (tx2, ty2) = latLonToTile(minLat, maxLon, z)
-                val spanPxX = (tx2 - tx1) * TILE_SIZE
-                val spanPxY = (ty2 - ty1) * TILE_SIZE
-                if (spanPxX <= usableW && spanPxY <= usableH) {
-                    chosenZoom = z
-                    break
-                }
-            }
-        }
-
-        val (centerTx, centerTy) = latLonToTile(centerLat, centerLon, chosenZoom)
-        val halfTilesX = (mapRect.width() / 2.0) / TILE_SIZE
-        val halfTilesY = (mapRect.height() / 2.0) / TILE_SIZE
-        return MercatorProjection(
-            zoom = chosenZoom,
-            topLeftTileX = centerTx - halfTilesX,
-            topLeftTileY = centerTy - halfTilesY,
-            mapRect = mapRect
-        )
-    }
-
-    private suspend fun fetchTilesForProjection(
-        projection: MercatorProjection
-    ): List<Pair<TileCoord, Bitmap>> = withTimeoutOrNull(3500L) {
-        coroutineScope {
-            val z = projection.zoom
-            val maxIndex = 1 shl z
-            val xStart = floor(projection.topLeftTileX).toInt()
-            val xEnd = ceil(projection.topLeftTileX + projection.mapRect.width() / TILE_SIZE).toInt() - 1
-            val yStart = floor(projection.topLeftTileY).toInt()
-            val yEnd = ceil(projection.topLeftTileY + projection.mapRect.height() / TILE_SIZE).toInt() - 1
-
-            val jobs = mutableListOf<kotlinx.coroutines.Deferred<Pair<TileCoord, Bitmap>?>>()
-            for (x in xStart..xEnd) {
-                for (y in yStart..yEnd) {
-                    if (y !in 0 until maxIndex) continue
-                    val wrappedX = ((x % maxIndex) + maxIndex) % maxIndex
-                    val drawCoord = TileCoord(z, x, y)
-                    jobs += async(Dispatchers.IO) {
-                        val bmp = downloadOsmTile(z, wrappedX, y)
-                        bmp?.let { drawCoord to it }
-                    }
-                }
-            }
-            jobs.awaitAll().filterNotNull()
-        }
-    } ?: emptyList()
-
-    private fun downloadOsmTile(z: Int, x: Int, y: Int): Bitmap? {
-        val url = "https://tile.openstreetmap.org/$z/$x/$y.png"
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "StrideGuard/1.1 (Android Safety App; https://www.theFrankes.com)")
-            .build()
-        return try {
-            tileClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val bytes = resp.body?.bytes() ?: return null
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun latLonToTile(lat: Double, lon: Double, zoom: Int): Pair<Double, Double> {
-        val clampedLat = lat.coerceIn(-85.0511, 85.0511)
-        val n = (1 shl zoom).toDouble()
-        val tx = (lon + 180.0) / 360.0 * n
-        val latRad = Math.toRadians(clampedLat)
-        val ty = (1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n
-        return tx to ty
     }
 
     private fun drawFallbackGrid(canvas: Canvas, mapRect: RectF) {

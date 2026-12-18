@@ -58,6 +58,24 @@ object AlertDispatcher {
         return "$baseMsg$locationBlock$statsBlock"
     }
 
+    fun buildFalseAlarmMessage(state: MonitorUiState): String {
+        val location = state.currentLocation
+        val locNote = if (location != null) {
+            val lat = String.format(Locale.US, "%.6f", location.latitude)
+            val lon = String.format(Locale.US, "%.6f", location.longitude)
+            "\nCurrent GPS: $lat, $lon"
+        } else {
+            ""
+        }
+        return String.format(
+            Locale.US,
+            "StrideGuard Update: FALSE ALARM - I am safe and okay. Sorry for the false alert!%s\nRun distance: %.2f mi (%.2f km)",
+            locNote,
+            state.distanceMiles,
+            state.distanceKilometers
+        )
+    }
+
     fun buildSmsComposeIntent(
         contact: EmergencyContact?,
         messageBody: String
@@ -193,6 +211,86 @@ object AlertDispatcher {
         }
     }
 
+    fun sendFalseAlarmSmsAlerts(
+        context: Context,
+        contacts: List<EmergencyContact>,
+        state: MonitorUiState
+    ): Pair<Boolean, String> {
+        val hasSmsPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.SEND_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasSmsPermission) {
+            return false to "SMS permission missing — open your messaging app to text I'm okay"
+        }
+
+        val targets = contacts.filter { it.isEnabled && it.phoneNumber.isNotBlank() }
+        if (targets.isEmpty()) {
+            return false to "No enabled emergency contacts with a phone number"
+        }
+
+        val candidates = resolveSmsManagerCandidates(context)
+        if (candidates.isEmpty()) {
+            return false to "SMS service unavailable on this device"
+        }
+
+        val messageBody = buildFalseAlarmMessage(state)
+        var sentCount = 0
+        var lastTargetName = ""
+        var lastPhone = ""
+        var lastError: String? = null
+
+        targets.forEachIndexed { index, contact ->
+            val phone = normalizePhoneForSms(contact.phoneNumber)
+            val sentIntent = PendingIntent.getBroadcast(
+                context,
+                3000 + index,
+                Intent(context, SmsSentReceiver::class.java).apply {
+                    action = SmsSentReceiver.ACTION_SMS_SENT
+                    putExtra(SmsSentReceiver.EXTRA_CONTACT_NAME, contact.name)
+                    putExtra(SmsSentReceiver.EXTRA_PHONE, phone)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            var dispatched = false
+            for (smsManager in candidates) {
+                try {
+                    val parts = smsManager.divideMessage(messageBody)
+                    if (parts.size > 1) {
+                        val sentIntents = ArrayList<PendingIntent>(parts.size).apply {
+                            repeat(parts.size) { add(sentIntent) }
+                        }
+                        smsManager.sendMultipartTextMessage(phone, null, parts, sentIntents, null)
+                    } else {
+                        smsManager.sendTextMessage(phone, null, messageBody, sentIntent, null)
+                    }
+                    dispatched = true
+                    break
+                } catch (t: Throwable) {
+                    lastError = t.localizedMessage ?: t::class.java.simpleName
+                }
+            }
+
+            if (dispatched) {
+                sentCount++
+                lastTargetName = contact.name
+                lastPhone = phone
+            }
+        }
+
+        return if (sentCount > 0) {
+            val summary = if (sentCount == 1) {
+                "False alarm 'I'm Okay' text sent to $lastTargetName ($lastPhone)"
+            } else {
+                "False alarm 'I'm Okay' text sent to $sentCount contacts"
+            }
+            true to summary
+        } else {
+            false to "Could not send cancel text (${lastError ?: "check cellular signal"})"
+        }
+    }
+
     fun normalizePhoneForSms(raw: String): String {
         val trimmed = raw.trim()
         val hasLeadingPlus = trimmed.startsWith("+")
@@ -246,7 +344,8 @@ object AlertDispatcher {
 
     suspend fun dispatchWebhooks(
         contacts: List<EmergencyContact>,
-        state: MonitorUiState
+        state: MonitorUiState,
+        isFalseAlarm: Boolean = false
     ): String? = withContext(Dispatchers.IO) {
         val webhookContacts = contacts.filter {
             val url = it.webhookUrl.trim()
@@ -259,10 +358,11 @@ object AlertDispatcher {
 
         for (contact in webhookContacts) {
             val url = contact.webhookUrl.trim()
-            val message = buildAlertMessage(contact, state)
+            val message = if (isFalseAlarm) buildFalseAlarmMessage(state) else buildAlertMessage(contact, state)
             val location = state.currentLocation
             val payload = JSONObject().apply {
                 put("app", "StrideGuard")
+                put("event", if (isFalseAlarm) "false_alarm_cancelled" else "emergency_alert")
                 put("contactName", contact.name)
                 put("phoneNumber", contact.phoneNumber)
                 put("message", message)
@@ -274,7 +374,7 @@ object AlertDispatcher {
                     put("longitude", location.longitude)
                     put(
                         "mapsUrl",
-                        String.format(Locale.US, "https://maps.google.com/?q=%.6f,%.6f", location.latitude, location.longitude)
+                        String.format(Locale.US, "https://maps.google.com/maps?q=%.6f%%2C%.6f", location.latitude, location.longitude)
                     )
                 }
             }.toString()
@@ -283,9 +383,9 @@ object AlertDispatcher {
             if (url.contains("ntfy.sh", ignoreCase = true)) {
                 requestBuilder
                     .post(message.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-                    .header("Title", "StrideGuard Emergency Alert")
-                    .header("Priority", "urgent")
-                    .header("Tags", "rotating_light,runner")
+                    .header("Title", if (isFalseAlarm) "StrideGuard: False Alarm (I'm Safe)" else "StrideGuard Emergency Alert")
+                    .header("Priority", if (isFalseAlarm) "default" else "urgent")
+                    .header("Tags", if (isFalseAlarm) "white_check_mark,runner" else "rotating_light,runner")
             } else {
                 requestBuilder.post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             }

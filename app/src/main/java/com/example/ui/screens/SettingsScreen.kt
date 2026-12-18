@@ -17,9 +17,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -28,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +46,7 @@ import com.example.R
 import com.example.data.AlarmSoundStyle
 import com.example.data.MotionSensitivity
 import com.example.data.UserSettings
+import com.example.monitor.LockScreenDiagnosticStatus
 import com.example.ui.components.formatTimeoutLabel
 import kotlin.math.roundToInt
 
@@ -51,6 +55,12 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     settings: UserSettings,
     isAlarmVolumeMuted: Boolean,
+    hasNotificationPermission: Boolean,
+    lockScreenStatus: LockScreenDiagnosticStatus,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenChannelSettings: () -> Unit,
+    onOpenSystemLockSettings: () -> Unit,
+    onTestLockScreenNotification: () -> Unit,
     onSetIdleTimeoutSeconds: (Int) -> Unit,
     onSetAlarmIntervalSeconds: (Int) -> Unit,
     onSetStationaryGraceSeconds: (Int) -> Unit,
@@ -408,6 +418,168 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("dark_mode_switch")
                         )
                     }
+                }
+            }
+        }
+
+        // Lock Screen Display & Diagnostics Card
+        item {
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Lock Screen Display",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (lockScreenStatus.allClear) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer
+                            }
+                        ) {
+                            Text(
+                                text = if (lockScreenStatus.allClear) "Ready" else "Check Settings",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (lockScreenStatus.allClear) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    // Live phone diagnostic summary
+                    val channelLabel = when {
+                        lockScreenStatus.channelBlocked -> "Blocked in Channel Settings"
+                        lockScreenStatus.channelHiddenOnLockScreen -> "Hidden on lock screen in Channel Settings"
+                        lockScreenStatus.channelMarkedSilent -> "Marked Silent (may hide on lock screen)"
+                        else -> "Alerting / Public (visible on lock screen)"
+                    }
+                    val osLockLabel = when (lockScreenStatus.systemLockScreenNotificationsOn) {
+                        false -> "OFF in Android Lock Screen settings"
+                        true -> if (lockScreenStatus.systemLockScreenPrivateHidden == true) {
+                            "On (sensitive content hidden)"
+                        } else {
+                            "On"
+                        }
+                        null -> "Check Phone Lock Screen settings"
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "App notifications: ${if (hasNotificationPermission) "Allowed" else "Blocked"}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = if (hasNotificationPermission) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error
+                            )
+                            Text(
+                                text = "Run monitor channel: $channelLabel",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (lockScreenStatus.channelBlocked || lockScreenStatus.channelMarkedSilent || lockScreenStatus.channelHiddenOnLockScreen) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            Text(
+                                text = "Phone lock screen notifications: $osLockLabel",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (lockScreenStatus.systemLockScreenNotificationsOn == false) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "• Lock-screen card: Shows distance & status below the lock-screen clock even while Google Fit or music is open.\n• Full-screen wake HUD: Keep StrideGuard open when tapping Start, lock with Power, and press Power to wake straight back to the big numbers.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (!hasNotificationPermission) {
+                        Button(
+                            onClick = onRequestNotificationPermission,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("settings_enable_notifications_button")
+                        ) {
+                            Text("Enable Lock Screen Notifications")
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onTestLockScreenNotification,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("settings_test_lockscreen_button")
+                    ) {
+                        Text("Post Test Lock Screen Card")
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenChannelSettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_channel_prefs_button")
+                        ) {
+                            Text("Channel Settings")
+                        }
+                        OutlinedButton(
+                            onClick = onOpenSystemLockSettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_lockscreen_prefs_button")
+                        ) {
+                            Text("Lock Screen")
+                        }
+                    }
+
+                    Text(
+                        text = "Phone settings to check if you still only see the clock or tiny icons:\n1) Channel Settings → make sure 'Default' (not Silent) and 'Lock screen: Show all content' are selected.\n2) Phone Settings → Notifications → Notifications on lock screen → choose 'Show conversations, default, and silent' (Pixel) or Lock screen → Notifications → 'Cards / Details' (Samsung).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
