@@ -121,6 +121,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun stitchRunSessions(preview: com.example.monitor.StitchPreview) {
+        viewModelScope.launch {
+            safetyRepository.stitchRunSessions(
+                olderId = preview.older.id,
+                newerId = preview.newer.id,
+                merged = preview.merged
+            )
+            _actionFeedback.value = if (preview.usedGpsGapBridge && preview.gapDistanceMeters > 1.0) {
+                val mi = preview.gapDistanceMeters / 1609.344
+                String.format(java.util.Locale.US, "Runs stitched (+%.2f mi GPS bridge)", mi)
+            } else {
+                "Runs stitched into one session"
+            }
+        }
+    }
+
     fun setIdleTimeoutSeconds(seconds: Int) {
         viewModelScope.launch { settingsRepository.setIdleTimeoutSeconds(seconds) }
     }

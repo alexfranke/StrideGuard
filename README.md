@@ -21,7 +21,9 @@ If you just want to install StrideGuard on an Android phone without compiling co
 - **Unattended Emergency Auto-SMS:** Automatically dispatches an SMS via your cellular SIM when your idle timer expires—no "tap to send" confirmation required if you are incapacitated.
 - **Clickable Maps Link & Street Map Snapshot:** Texts pure GSM-7 GPS coordinates plus a clickable `maps.google.com` pin link, and can generate/share a street-map snapshot image (powered by OpenStreetMap) showing your route and stop location.
 - **Silent-Override Stationary Alarm:** Emits a repeating buzzer or alarm ringtone every 5–20 seconds on Android's **Alarm** audio stream (overriding silent/vibrate ringer mode) until movement resumes or you reset the timer.
-- **Live Run Telemetry:** Displays real-time Moving / Stationary status, elapsed time, time since movement was last detected, previous & total stationary duration, and distance traveled in both **miles** and **kilometers**.
+- **Live Run Telemetry & Cycling Live Stats:** Large-font **Live Stats** panel that cycles on tap between **Distance** (`mi` / `km`), **Average Pace** (`min/mi` & `min/km`), **Average Speed** (`mph` & `km/h`), and **Run Time** (elapsed + total stationary), plus an OpenStreetMap street-map background on the live GPS route.
+- **Accidental-Stop Protection & Run Stitching:** Tactile **Slide to Stop** slider prevents stopping a run by accident while locking the screen, and **Stitch Last 2** merges accidentally split sessions (repairing elapsed time and bridging the straight-line GPS gap).
+- **One-Tap False Alarm Cancellation:** After an alert fires, send a **"False Alarm — Send 'I'm Okay' Text"** SMS from either the Monitor screen or the lock-screen notification without opening your messaging app.
 - **Optional Webhook Alerts:** Supports instant background HTTPS webhooks (e.g., [`ntfy.sh`](https://ntfy.sh)) alongside SMS.
 - **Energy-Efficient & Private:** Batched low-power motion sensors, configurable GPS polling, dark mode toggle, and 100% local on-device storage (contacts, run logs, and settings never leave your phone except when sending an alert).
 
@@ -73,9 +75,12 @@ When you install an `.apk` file directly on **Android 13, 14, 15, or 16** (from 
    - Choose **Alarm Buzz Interval** (e.g., every 10s), **Alarm sound type** (Buzzer, System Alarm Ringtone, or Vibrate Only), **Motion Sensitivity**, **Energy Efficiency Mode**, and **Dark Mode**.
 3. **Start Your Run (`Monitor` tab):**
    - Tap **Start Monitoring** and open your usual music or fitness app.
+   - Tap the **Live Stats** card mid-run to cycle between **Distance** (`mi` / `km`), **Average Pace**, **Average Speed**, and **Run Time**.
    - If you pause longer than the grace period, the alarm will buzz/sound every few seconds until you start moving again or tap **I'm Okay — Reset Timer**.
-   - If the full idle timer expires, StrideGuard automatically sends your emergency SMS (plus any configured webhooks) and updates the notification with carrier delivery confirmation.
-   - Tap **Stop Monitoring** when you finish your run.
+   - If the full idle timer expires, StrideGuard automatically sends your emergency SMS (plus any configured webhooks) and displays a one-tap **False Alarm — Send 'I'm Okay' Text** button to cancel.
+   - Drag the **Slide to Stop** bar across when you finish your run. If you accidentally split a run, tap **Stitch Last 2** above **Recent Monitored Runs** to combine the last two entries.
+4. **Check Lock Screen Display (`Settings` tab → Lock Screen Display):**
+   - View live diagnostic status for app notifications, the active run monitor channel, and phone lock-screen settings, and tap **Post Test Lock Screen Card** to verify visibility below your lock-screen clock.
 
 ---
 
@@ -85,24 +90,63 @@ When you install an `.apk` file directly on **Android 13, 14, 15, or 16** (from 
 .
 ├── .github/workflows/build-apk.yml   # GitHub Actions CI workflow to test & build APK artifacts
 ├── releases/
-│   └── StrideGuard.apk               # Prebuilt installable Android APK (Version 1.2, Build 3)
+│   └── StrideGuard.apk               # Prebuilt installable Android APK (Version 1.3, Build 6)
 ├── app/
 │   ├── build.gradle.kts              # App Gradle build configuration & dependencies
 │   └── src/
 │       ├── main/
 │       │   ├── AndroidManifest.xml   # Permissions, foreground service, SMS receiver, FileProvider
 │       │   ├── java/com/example/
-│       │   │   ├── MainActivity.kt               # Navigation shell, permission flows & lifecycle hooks
-│       │   │   ├── data/                         # Room DB entities/DAO, repositories & DataStore settings
-│       │   │   ├── monitor/                      # LocationHelper, AlarmBuzzer, AlertDispatcher, OSM MapSnapshotGenerator, SmsSentReceiver
+│       │   │   ├── MainActivity.kt               # Navigation shell, permission flows & lock-screen flags
+│       │   │   ├── data/                         # Room DB (v2 migration), repositories & DataStore settings
+│       │   │   ├── monitor/                      # LocationHelper, AlarmBuzzer, AlertDispatcher, OSM tiles, Stitcher, LiveStats, Diagnostics
 │       │   │   ├── service/RunMonitorService.kt  # Background foreground service for sensors, GPS & alert timers
-│       │   │   └── ui/                           # ViewModel, Material 3 theme, Monitor/Contacts/Settings/About screens
+│       │   │   └── ui/                           # ViewModel, Material 3 theme, components & Monitor/Contacts/Settings/About screens
 │       │   └── res/                              # Drawables, adaptive launcher icons, fonts, strings & XML configs
 │       └── test/java/com/example/StrideGuardLogicTest.kt  # Core unit tests
 ├── build.gradle.kts                  # Root Gradle build script
 ├── gradle/libs.versions.toml         # Version catalog
 └── settings.gradle.kts               # Gradle project settings (StrideGuard)
 ```
+
+---
+
+## Version History
+
+> *Keep this table and changelog updated whenever `versionCode` / `versionName` changes in `app/build.gradle.kts`.*
+
+### Version 1.3 (Build 6) — *Current*
+- Added **Slide to Stop** horizontal slider during active monitoring to prevent accidental run stops when locking the screen.
+- Added **Stitch Last 2** in **Recent Monitored Runs** with a preview dialog showing elapsed gap time and straight-line (Haversine) GPS bridge distance for consecutive runs.
+- Upgraded Room database to schema **v2** (`MIGRATION_1_2`) to save run end times and start/end GPS coordinates while preserving existing run history.
+- Renamed `"Paused"` to **`"Stationary"`** in run history entries to clarify it represents total cumulative stationary time detected during the run.
+- Expanded the large-font spotlight into a tappable **Live Stats** card that cycles between **Distance** (`mi` / `km`), **Average Pace** (`min/mi` & `min/km`), **Average Speed** (`mph` & `km/h`), and **Run Time** (elapsed + total stationary).
+- Added unit tests for `RunHistoryStitcher` and `LiveStatsCalculator`.
+
+### Version 1.2.2 (Build 5)
+- Fixed Android 12–16 classifying the run monitor notification channel as **Silent** (which hides it from lock screens by default) by switching to a fresh non-silent channel (`strideguard_monitor_v4`) while keeping live updates quiet via `setOnlyAlertOnce(true)`.
+- Added live **Lock Screen Diagnostics** inside **Settings → Lock Screen Display** checking app notification permission, channel importance/visibility, and system lock-screen settings, plus direct **Channel Settings** and **Lock Screen** shortcut buttons.
+
+### Version 1.2.1 (Build 4)
+- Removed `setSilent(true)` on the active monitoring notification builder and added a crisp monochrome shield vector notification icon (`ic_notification_shield`) for lock-screen clarity.
+- Added re-check of `POST_NOTIFICATIONS` permission on resume and a **Post Test Lock Screen Card** diagnostic button in **Settings → Lock Screen Display**.
+- Hardened `setShowWhenLocked` flag management across activity creation and resume while monitoring.
+
+### Version 1.2 (Build 3)
+- Fixed ~2× GPS distance over-counting by switching from simultaneous multi-provider streams (`Fused` + `GPS` + `Network`) to a single primary `FusedLocationProvider` stream (with native GPS fallback on failure) plus monotonic timestamp, accuracy, jitter, and speed filtering.
+- Added public silent lock-screen monitoring notification (`BigTextStyle`), over-lock-screen wake display, and a large-font Spotlight panel highlighting **Distance** while moving or **Total Inactive Time** when stationary/alerted.
+- Added cached OpenStreetMap street map tiles behind the **Live GPS Route** card (`OsmMapTileCache`).
+- Added one-tap **False Alarm — Send 'I'm Okay' Text** button on the Monitor screen and **False Alarm** action on the notification.
+
+### Version 1.1 (Build 2)
+- Fixed `getGroupIdLevel1` `SecurityException` during background `SEND_SMS` by declaring and requesting `READ_PHONE_STATE` alongside `SEND_SMS` with `SmsManager` fallback handling.
+- Added real OpenStreetMap street-tile rendering to map snapshots and improved GPS lock acquisition (`LocationHelper`).
+- Fixed Google Maps URL clickability in emergency SMS texts (`https://maps.google.com/maps?q=lat%2Clon` using pure GSM-7 ASCII).
+- Added **About** screen with author, copyright, website (`www.theFrankes.com`), and dynamic version/build info; replaced mipmap image with a vector emblem to fix About tab crash.
+- Added `README.md`, prebuilt `releases/StrideGuard.apk`, and GitHub Actions APK workflow with automatic `debug.keystore` generation fallback.
+
+### Version 1.0 (Build 1)
+- Initial release of **StrideGuard**: background motion monitoring, dual `mi`/`km` GPS tracking, configurable idle timer, silent-override repeating alarm (buzzer, alarm ringtone, vibrate-only), emergency contacts & automatic background `SEND_SMS` + optional webhook alerts, local Room run history, dark mode, and energy-efficiency mode.
 
 ---
 

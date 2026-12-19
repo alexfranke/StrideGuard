@@ -393,6 +393,7 @@ fun StrideGuardApp(viewModel: MainViewModel) {
                             },
                             onNavigateToContacts = { currentTab = AppTab.CONTACTS },
                             onDeleteRunSession = { viewModel.deleteRunSession(it) },
+                            onStitchRunSessions = { viewModel.stitchRunSessions(it) },
                             modifier = contentModifier.align(Alignment.Top)
                         )
                     }

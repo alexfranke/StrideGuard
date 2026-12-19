@@ -35,4 +35,8 @@ class SafetyRepository(private val dao: StrideGuardDao) {
     suspend fun deleteRunSession(sessionId: Long) {
         dao.deleteRunSessionById(sessionId)
     }
+
+    suspend fun stitchRunSessions(olderId: Long, newerId: Long, merged: RunSessionLog) {
+        dao.stitchRunSessions(olderId, newerId, merged)
+    }
 }

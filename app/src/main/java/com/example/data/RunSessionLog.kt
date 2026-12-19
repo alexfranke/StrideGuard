@@ -10,5 +10,13 @@ data class RunSessionLog(
     val durationSeconds: Long,
     val distanceMeters: Double,
     val totalStationarySeconds: Long,
-    val alertTriggered: Boolean
-)
+    val alertTriggered: Boolean,
+    val endedAtMillis: Long? = null,
+    val startLat: Double? = null,
+    val startLon: Double? = null,
+    val endLat: Double? = null,
+    val endLon: Double? = null
+) {
+    val effectiveEndedAtMillis: Long
+        get() = endedAtMillis ?: (startedAtMillis + durationSeconds * 1000L)
+}

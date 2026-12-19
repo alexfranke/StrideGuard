@@ -36,13 +36,13 @@ import androidx.compose.material.icons.filled.CancelScheduleSend
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -57,11 +57,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,11 +93,17 @@ import com.example.data.EmergencyContact
 import com.example.data.RunSessionLog
 import com.example.data.UserSettings
 import com.example.monitor.GeoPoint
+import com.example.monitor.LiveStatMode
 import com.example.monitor.MonitorPhase
 import com.example.monitor.MonitorUiState
 import com.example.monitor.OsmMapTileCache
 import com.example.monitor.OsmTileKey
 import com.example.monitor.OsmViewport
+import com.example.monitor.RunHistoryStitcher
+import com.example.monitor.StitchPreview
+import com.example.ui.components.LiveStatsSpotlight
+import com.example.ui.components.SlideToStopControl
+import com.example.ui.components.StitchRunsDialog
 import com.example.ui.components.formatDurationSeconds
 import com.example.ui.components.formatTimeoutLabel
 import com.example.ui.components.formatTimestamp
@@ -123,8 +131,26 @@ fun MonitorScreen(
     onCallPrimaryContact: () -> Unit,
     onNavigateToContacts: () -> Unit,
     onDeleteRunSession: (Long) -> Unit,
+    onStitchRunSessions: (StitchPreview) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var selectedStatModeName by rememberSaveable { mutableStateOf(LiveStatMode.DISTANCE.name) }
+    val selectedStatMode = remember(selectedStatModeName) {
+        LiveStatMode.entries.firstOrNull { it.name == selectedStatModeName } ?: LiveStatMode.DISTANCE
+    }
+    var pendingStitchPreview by remember { mutableStateOf<StitchPreview?>(null) }
+
+    pendingStitchPreview?.let { preview ->
+        StitchRunsDialog(
+            preview = preview,
+            onConfirm = {
+                onStitchRunSessions(preview)
+                pendingStitchPreview = null
+            },
+            onDismiss = { pendingStitchPreview = null }
+        )
+    }
+
     val statusColor by animateColorAsState(
         targetValue = when (monitorState.phase) {
             MonitorPhase.IDLE -> MaterialTheme.colorScheme.secondary
@@ -185,7 +211,13 @@ fun MonitorScreen(
             HeroStatusCard(
                 state = monitorState,
                 settings = settings,
-                accentColor = statusColor
+                accentColor = statusColor,
+                selectedStatMode = selectedStatMode,
+                onCycleStatMode = {
+                    val modes = LiveStatMode.entries
+                    val next = modes[(selectedStatMode.ordinal + 1) % modes.size]
+                    selectedStatModeName = next.name
+                }
             )
         }
 
@@ -298,12 +330,38 @@ fun MonitorScreen(
         // Recent Run Safety History
         if (recentRuns.isNotEmpty()) {
             item {
-                Text(
-                    text = "Recent Monitored Runs",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.padding(top = 6.dp)
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Recent Monitored Runs",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    if (recentRuns.size >= 2) {
+                        TextButton(
+                            onClick = {
+                                pendingStitchPreview = RunHistoryStitcher.previewStitch(
+                                    older = recentRuns[1],
+                                    newer = recentRuns[0]
+                                )
+                            },
+                            modifier = Modifier.testTag("stitch_last_two_runs_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MergeType,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Stitch Last 2")
+                        }
+                    }
+                }
             }
             items(recentRuns.take(5), key = { it.id }) { run ->
                 RecentRunRow(
@@ -377,7 +435,9 @@ private fun PermissionCard(
 private fun HeroStatusCard(
     state: MonitorUiState,
     settings: UserSettings,
-    accentColor: Color
+    accentColor: Color,
+    selectedStatMode: LiveStatMode,
+    onCycleStatMode: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val pulseAlpha by infiniteTransition.animateFloat(
@@ -476,100 +536,14 @@ private fun HeroStatusCard(
                     }
                 }
 
-                // High-Visibility Spotlight for Active Run Distance or Stationary/Alert Inactive Time
+                // Tappable Cycling Live Stats Spotlight (auto-switches to Inactive Time on warning/alert)
                 if (state.isMonitoring) {
-                    val showInactiveSpotlight = state.phase == MonitorPhase.ALERT_TRIGGERED ||
-                        state.phase == MonitorPhase.STATIONARY_WARNING ||
-                        (state.alertNeedsCancellation && state.secondsSinceMovement > 0L)
-
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = accentColor.copy(alpha = 0.10f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("hero_spotlight_panel")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            if (showInactiveSpotlight) {
-                                val inactiveDisplay = if (state.phase == MonitorPhase.ALERT_TRIGGERED) {
-                                    state.totalStationarySeconds + state.secondsSinceMovement
-                                } else {
-                                    state.secondsSinceMovement
-                                }
-                                Text(
-                                    text = if (state.phase == MonitorPhase.ALERT_TRIGGERED) {
-                                        "TOTAL INACTIVE TIME (ALERT SENT)"
-                                    } else {
-                                        "INACTIVE TIME"
-                                    },
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = accentColor,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = formatDurationSeconds(inactiveDisplay),
-                                    fontSize = 42.sp,
-                                    lineHeight = 46.sp,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    color = accentColor,
-                                    modifier = Modifier.testTag("hero_spotlight_inactive")
-                                )
-                                Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "Current stop: %s · Distance: %.2f mi / %.2f km",
-                                        formatDurationSeconds(state.secondsSinceMovement),
-                                        state.distanceMiles,
-                                        state.distanceKilometers
-                                    ),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            } else {
-                                Text(
-                                    text = "LIVE DISTANCE",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = accentColor,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.Bottom,
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = String.format(Locale.US, "%.2f mi", state.distanceMiles),
-                                        fontSize = 38.sp,
-                                        lineHeight = 42.sp,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.testTag("hero_spotlight_miles")
-                                    )
-                                    Text(
-                                        text = String.format(Locale.US, "%.2f km", state.distanceKilometers),
-                                        fontSize = 24.sp,
-                                        lineHeight = 28.sp,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(bottom = 3.dp)
-                                    )
-                                }
-                                Text(
-                                    text = "Elapsed: ${formatDurationSeconds(state.elapsedSeconds)} · Motion active",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
+                    LiveStatsSpotlight(
+                        state = state,
+                        accentColor = accentColor,
+                        selectedMode = selectedStatMode,
+                        onCycleMode = onCycleStatMode
+                    )
                 }
 
                 // Real-Time Motion Sensor Activity Bar
@@ -799,42 +773,33 @@ private fun StartStopControlButton(
     onStart: () -> Unit,
     onStop: () -> Unit
 ) {
-    val containerColor = if (isMonitoring) {
-        MaterialTheme.colorScheme.error
+    if (isMonitoring) {
+        SlideToStopControl(onStopConfirmed = onStop)
     } else {
-        MaterialTheme.colorScheme.primary
-    }
-    val contentColor = if (isMonitoring) {
-        MaterialTheme.colorScheme.onError
-    } else {
-        MaterialTheme.colorScheme.onPrimary
-    }
-
-    Button(
-        onClick = if (isMonitoring) onStop else onStart,
-        shape = RoundedCornerShape(20.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = containerColor,
-            contentColor = contentColor
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(64.dp)
-            .testTag(if (isMonitoring) "stop_monitoring_button" else "start_monitoring_button")
-    ) {
-        Icon(
-            imageVector = if (isMonitoring) Icons.Default.Stop else Icons.Default.PlayArrow,
-            contentDescription = null,
-            modifier = Modifier.size(28.dp)
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Text(
-            text = stringResource(
-                if (isMonitoring) R.string.action_stop_monitoring else R.string.action_start_monitoring
+        Button(
+            onClick = onStart,
+            shape = RoundedCornerShape(20.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary
             ),
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold
-        )
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .testTag("start_monitoring_button")
+        ) {
+            Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = null,
+                modifier = Modifier.size(28.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = stringResource(R.string.action_start_monitoring),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 
@@ -1234,7 +1199,7 @@ private fun RecentRunRow(
                 Text(
                     text = String.format(
                         Locale.US,
-                        "%s · %.2f mi / %.2f km · Paused %s%s",
+                        "%s · %.2f mi / %.2f km · Stationary %s%s",
                         formatDurationSeconds(session.durationSeconds),
                         miles,
                         km,

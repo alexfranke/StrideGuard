@@ -1,11 +1,15 @@
 package com.example
 
 import com.example.data.EmergencyContact
+import com.example.data.RunSessionLog
 import com.example.monitor.AlertDispatcher
 import com.example.monitor.GeoPoint
+import com.example.monitor.LiveStatsCalculator
 import com.example.monitor.MonitorPhase
 import com.example.monitor.MonitorUiState
+import com.example.monitor.RunHistoryStitcher
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -60,5 +64,80 @@ class StrideGuardLogicTest {
         assertTrue(msg.contains("3.15 mi"))
         assertTrue(msg.contains("5.07 km"))
         assertTrue(msg.contains("35.779600, -78.638200"))
+    }
+
+    @Test
+    fun `stitch runs bridges elapsed time and crow-flies gps gap`() {
+        val older = RunSessionLog(
+            id = 1L,
+            startedAtMillis = 1_000_000L,
+            endedAtMillis = 1_600_000L,
+            durationSeconds = 600L,
+            distanceMeters = 1609.344,
+            totalStationarySeconds = 12L,
+            alertTriggered = false,
+            startLat = 35.7700,
+            startLon = -78.6400,
+            endLat = 35.7800,
+            endLon = -78.6400
+        )
+        val newer = RunSessionLog(
+            id = 2L,
+            startedAtMillis = 1_630_000L, // 30s gap
+            endedAtMillis = 2_230_000L,
+            durationSeconds = 600L,
+            distanceMeters = 1609.344,
+            totalStationarySeconds = 8L,
+            alertTriggered = true,
+            startLat = 35.7810, // ~111m north
+            startLon = -78.6400,
+            endLat = 35.7900,
+            endLon = -78.6400
+        )
+        val preview = RunHistoryStitcher.previewStitch(older, newer)
+        assertTrue(preview.usedGpsGapBridge)
+        assertEquals(30L, preview.gapSeconds)
+        assertEquals(1230L, preview.merged.durationSeconds)
+        assertEquals(20L, preview.merged.totalStationarySeconds)
+        assertTrue(preview.merged.alertTriggered)
+        assertEquals(111.2, preview.gapDistanceMeters, 5.0)
+        assertEquals(3218.688 + preview.gapDistanceMeters, preview.merged.distanceMeters, 0.1)
+    }
+
+    @Test
+    fun `stitch runs gracefully handles legacy entries without coordinates`() {
+        val older = RunSessionLog(
+            id = 1L,
+            startedAtMillis = 1_000_000L,
+            durationSeconds = 600L,
+            distanceMeters = 1000.0,
+            totalStationarySeconds = 38L,
+            alertTriggered = false
+        )
+        val newer = RunSessionLog(
+            id = 2L,
+            startedAtMillis = 1_645_000L, // 45s after older estimated end
+            durationSeconds = 300L,
+            distanceMeters = 500.0,
+            totalStationarySeconds = 0L,
+            alertTriggered = false
+        )
+        val preview = RunHistoryStitcher.previewStitch(older, newer)
+        assertFalse(preview.usedGpsGapBridge)
+        assertEquals(45L, preview.gapSeconds)
+        assertEquals(945L, preview.merged.durationSeconds)
+        assertEquals(1500.0, preview.merged.distanceMeters, 0.01)
+    }
+
+    @Test
+    fun `live stats calculator formats pace and speed accurately`() {
+        // 1 mile in 10 minutes (600s) -> 10:00 /mi, 6.0 mph
+        assertEquals("10:00 /mi", LiveStatsCalculator.formatPaceMinPerMile(1609.344, 600L))
+        assertEquals(6.0, LiveStatsCalculator.speedMph(1609.344, 600L), 0.05)
+        // 1 km in 5 minutes (300s) -> 5:00 /km, 12.0 km/h
+        assertEquals("5:00 /km", LiveStatsCalculator.formatPaceMinPerKm(1000.0, 300L))
+        assertEquals(12.0, LiveStatsCalculator.speedKmh(1000.0, 300L), 0.05)
+        // Below threshold shows placeholder
+        assertEquals("--:-- /mi", LiveStatsCalculator.formatPaceMinPerMile(10.0, 30L))
     }
 }

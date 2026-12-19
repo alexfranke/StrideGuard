@@ -41,4 +41,11 @@ interface StrideGuardDao {
 
     @Query("DELETE FROM run_sessions WHERE id = :sessionId")
     suspend fun deleteRunSessionById(sessionId: Long)
+
+    @Transaction
+    suspend fun stitchRunSessions(olderId: Long, newerId: Long, merged: RunSessionLog) {
+        deleteRunSessionById(olderId)
+        deleteRunSessionById(newerId)
+        insertRunSession(merged)
+    }
 }

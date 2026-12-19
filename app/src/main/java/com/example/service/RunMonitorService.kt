@@ -255,13 +255,20 @@ class RunMonitorService : Service(), SensorEventListener {
 
         serviceScope.launch(Dispatchers.IO) {
             if (snapshot.elapsedSeconds >= 3L) {
+                val startPt = snapshot.routePoints.firstOrNull() ?: snapshot.currentLocation
+                val endPt = snapshot.currentLocation ?: snapshot.routePoints.lastOrNull()
                 safetyRepository.logRunSession(
                     RunSessionLog(
                         startedAtMillis = snapshot.startedAtMillis,
                         durationSeconds = snapshot.elapsedSeconds,
                         distanceMeters = snapshot.distanceMeters,
                         totalStationarySeconds = finalTotalStationary,
-                        alertTriggered = snapshot.alertTriggeredAtMillis != null
+                        alertTriggered = snapshot.alertTriggeredAtMillis != null,
+                        endedAtMillis = System.currentTimeMillis(),
+                        startLat = startPt?.latitude,
+                        startLon = startPt?.longitude,
+                        endLat = endPt?.latitude,
+                        endLon = endPt?.longitude
                     )
                 )
             }
