@@ -2,6 +2,15 @@
 
 **StrideGuard** is an Android safety companion for solo runners. Before heading out for a run, tap **Start Monitoring** — StrideGuard tracks your movement in the background using your phone's motion sensors and GPS while you use music or fitness apps. If you stop moving unexpectedly for longer than your configured idle timer, StrideGuard sounds a silent-override alarm to alert you or anyone nearby and **automatically sends an emergency text message** with your GPS coordinates and a clickable Google Maps pin link to your emergency contacts.
 
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/monitor_active.jpg" alt="Active run monitoring with Live Stats, Slide to Stop, and OpenStreetMap route" width="195"/><br/><sub><b>Active Run &amp; Live Stats</b></sub></td>
+    <td align="center"><img src="docs/screenshots/monitor_alert.jpg" alt="Triggered emergency alert with inactive timer and one-tap False Alarm cancel button" width="195"/><br/><sub><b>Alert &amp; False Alarm Cancel</b></sub></td>
+    <td align="center"><img src="docs/screenshots/contacts_actions.jpg" alt="Emergency contacts and preconfigured auto-SMS and alarm actions" width="195"/><br/><sub><b>Contacts &amp; Actions</b></sub></td>
+    <td align="center"><img src="docs/screenshots/settings_lockscreen.jpg" alt="Idle timer, alarm settings, dark mode, and lock screen diagnostics" width="195"/><br/><sub><b>Settings &amp; Lock Screen</b></sub></td>
+  </tr>
+</table>
+
 ---
 
 ## Prebuilt APK Download (Easiest Way to Install)
@@ -89,6 +98,7 @@ When you install an `.apk` file directly on **Android 13, 14, 15, or 16** (from 
 ```text
 .
 ├── .github/workflows/build-apk.yml   # GitHub Actions CI workflow to test & build APK artifacts
+├── docs/screenshots/                 # Dark-mode app preview screenshots shown above
 ├── releases/
 │   └── StrideGuard.apk               # Prebuilt installable Android APK (Version 1.3, Build 6)
 ├── app/
